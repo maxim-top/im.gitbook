@@ -40,7 +40,8 @@ jobs:
     - name: Check deploy
       run: |
         ReleaseSize=`du -sb _book/ |awk '{print $1}'`
-        response=$(curl -X POST ${{ github.event.inputs.check_url }} \
+        check_url=$(jq -r '.inputs.check_url' "$GITHUB_EVENT_PATH")
+        response=$(curl -X POST "$check_url" \
         -H "Content-Type: application/json" \
         -d "{\"release_size\": $ReleaseSize}")
         echo "Response: $response"
@@ -85,13 +86,25 @@ jobs:
         CDN_URL: ${{ github.event.inputs.cdn_url }}
       run: python3 _central/scripts/refresh_cdn.py --type Directory --path "$CDN_URL"
 
-    # 发送成功回调
+    # Connector will verify the run after this job exits. A lost notice cannot change its result.
+    - name: Notify Connector that deployment finished
+      if: always() && endsWith(inputs.callback_url, '&notify_only=1')
+      continue-on-error: true
+      run: |
+        callback_url=$(jq -r '.inputs.callback_url' "$GITHUB_EVENT_PATH")
+        curl --fail --silent --show-error --connect-timeout 3 --max-time 8 \
+          --retry 2 --retry-delay 2 --retry-max-time 30 --retry-connrefused \
+          --output "$RUNNER_TEMP/deployment-notice.json" \
+          -H 'Content-Type: application/json' --data '{"status":"finished"}' "$callback_url"
+        jq -se 'length == 1 and (.[0] | .code == 200 and .data.success == true)' \
+          "$RUNNER_TEMP/deployment-notice.json" >/dev/null
+
+    # Legacy deployments still expect an explicit result.
     - name: Send success callback
       id: report_success
-      if: success()
-      env:
-        CALLBACK_URL: ${{ inputs.callback_url }}
+      if: success() && !endsWith(inputs.callback_url, '&notify_only=1')
       run: |
+        CALLBACK_URL=$(jq -r '.inputs.callback_url' "$GITHUB_EVENT_PATH")
         receipt="$RUNNER_TEMP/deploy-finish.json"
         status=$(curl --silent --show-error --connect-timeout 10 --max-time 60 \
           --output "$receipt" --write-out '%{http_code}' \
@@ -103,8 +116,7 @@ jobs:
 
     # A missing acknowledgement must not overwrite a successful deployment.
     - name: Send failure callback
-      if: failure() && steps.report_success.outcome == 'skipped'
-      env:
-        CALLBACK_URL: ${{ inputs.callback_url }}
+      if: failure() && steps.report_success.outcome == 'skipped' && !endsWith(inputs.callback_url, '&notify_only=1')
       run: |
+        CALLBACK_URL=$(jq -r '.inputs.callback_url' "$GITHUB_EVENT_PATH")
         curl -X POST "$CALLBACK_URL" -H "Content-Type: application/json" -d '{"status":"error"}'
