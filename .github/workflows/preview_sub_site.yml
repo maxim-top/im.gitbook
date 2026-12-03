@@ -99,7 +99,11 @@ jobs:
     - name: Build GitBook
       run: |
         mkdir -p ../cache
-        gitbook build
+        if grep -Fxq 'build-native:' Makefile && [ -f scripts/build_languages.py ]; then
+          make build-native
+        else
+          gitbook build
+        fi
       working-directory: _site
 
     - name: Format output

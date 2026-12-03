@@ -43,6 +43,9 @@ jobs:
         tar xzvf book.tar.gz
     
     - name: Check deployment and storage
+      id: preflight
+      env:
+        OSS_PATH: ${{ inputs.oss_path }}
       run: |
         size=$(du -sb _book/ | awk '{print $1}')
         payload=$(jq -n --argjson size "$size" '{release_size: $size}')
@@ -53,6 +56,15 @@ jobs:
         if ! jq -e '.code == 200 and .data.success == true' "$file" >/dev/null; then
           jq -r '.message // "Deployment check failed"' "$file" >&2
           exit 1
+        fi
+
+        mirror_path=$(jq -r '.data.mirror_path // empty' "$file")
+        if [[ -n "$mirror_path" ]]; then
+          if [[ "$mirror_path" != "$OSS_PATH" || ! "$mirror_path" =~ ^/[a-z]{6}$ || ! -s _book/index.html ]]; then
+            echo "::error::Cannot mirror site files. Check the site directory and built homepage."
+            exit 1
+          fi
+          echo "mirror=true" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Upload to OSS
@@ -71,8 +83,8 @@ jobs:
         # Upload ALL other files before uploading HTML files
         delay-html-file-upload: true
 
-        # Prevent deleting missing remote files compared to local (defaults to `false`)
-        no-delete-remote-files: true
+        # Mirror only the site directory authorized by Connector.
+        no-delete-remote-files: ${{ steps.preflight.outputs.mirror != 'true' }}
 
         # Retry 10 times on failure of each OSS operation
         retry: 10
