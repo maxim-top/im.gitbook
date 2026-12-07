@@ -35,19 +35,23 @@ jobs:
         fetch-depth: 1
         sparse-checkout: |
           scripts/refresh_cdn.py
+          scripts/unpack_site.py
         sparse-checkout-cone-mode: false
 
     - name: Download book
+      env:
+        BOOK_URL: ${{ inputs.book_url }}
       run: |
-        wget ${{ github.event.inputs.book_url }}
-        tar xzvf book.tar.gz
-    
+        curl --fail --location --silent --show-error --globoff --proto '=https' --proto-redir '=https' \
+          --output "$RUNNER_TEMP/book.tar.gz" -- "$BOOK_URL"
+        python3 -I _central/scripts/unpack_site.py "$RUNNER_TEMP/book.tar.gz" site-content
+
     - name: Check deployment and storage
       id: preflight
       env:
         OSS_PATH: ${{ inputs.oss_path }}
       run: |
-        size=$(du -sb _book/ | awk '{print $1}')
+        size=$(du -sb site-content/_book/ | awk '{print $1}')
         payload=$(jq -n --argjson size "$size" '{release_size: $size}')
         check_url=$(jq -r '.inputs.check_url' "$GITHUB_EVENT_PATH")
         file="$RUNNER_TEMP/deployment-check.json"
@@ -60,7 +64,7 @@ jobs:
 
         mirror_path=$(jq -r '.data.mirror_path // empty' "$file")
         if [[ -n "$mirror_path" ]]; then
-          if [[ "$mirror_path" != "$OSS_PATH" || ! "$mirror_path" =~ ^/[a-z]{6}$ || ! -s _book/index.html ]]; then
+          if [[ "$mirror_path" != "$OSS_PATH" || ! "$mirror_path" =~ ^/[a-z]{6}$ || ! -s site-content/_book/index.html ]]; then
             echo "::error::Cannot mirror site files. Check the site directory and built homepage."
             exit 1
           fi
@@ -77,7 +81,7 @@ jobs:
         endpoint: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
 
         # Upload the built website files in "dist" directory to remote "my-website/" prefix
-        local-path: _book
+        local-path: site-content/_book
         remote-path: ${{ github.event.inputs.oss_path }}
 
         # Upload ALL other files before uploading HTML files
