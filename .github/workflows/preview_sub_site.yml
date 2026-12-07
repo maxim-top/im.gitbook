@@ -1,4 +1,4 @@
-name: Build GrowAI preview site
+name: Deploy GrowAI preview site
 
 on:
   workflow_dispatch:
@@ -21,13 +21,14 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: growai-preview-${{ inputs.site_name }}
   cancel-in-progress: true
 
 jobs:
-  build_and_deploy_preview:
+  deploy_preview:
     runs-on: ubuntu-latest
     steps:
     - name: Validate inputs
@@ -49,100 +50,53 @@ jobs:
       uses: actions/checkout@v4
       with:
         path: _central
+        persist-credentials: false
         fetch-depth: 1
         sparse-checkout: |
           scripts/refresh_cdn.py
-          scripts/subdirectory_summary.py
+          scripts/unpack_site.py
         sparse-checkout-cone-mode: false
 
-    - name: Checkout preview commit
-      uses: actions/checkout@v4
-      with:
-        repository: ${{ inputs.repository }}
-        ref: ${{ inputs.commit_sha }}
-        fetch-depth: 1
-        submodules: 'true'
-        path: _site
-
-    - name: Setup Node.js
-      uses: actions/setup-node@v3
-      with:
-        node-version: '10'
-
-    - name: Restore GitBook CLI
-      uses: actions/cache@v4
-      with:
-        path: .gitbook-cli
-        key: growai-gitbook-cli-${{ runner.os }}-node10-2.3.2
-
-    - name: Restore GitBook dependencies
-      id: gitbook-dependencies
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.gitbook
-          _site/node_modules
-        key: growai-gitbook-${{ runner.os }}-${{ hashFiles('_site/book.json', '_site/*/book.json', '_site/LANGS.md') }}
-
-    - name: Prepare GitBook CLI
+    - name: Build and download this preview
+      timeout-minutes: 75
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SITE_REPOSITORY: ${{ inputs.repository }}
+        COMMIT_SHA: ${{ inputs.commit_sha }}
       run: |
-        echo "${{ github.workspace }}/.gitbook-cli/node_modules/.bin" >> "$GITHUB_PATH"
-        if [[ ! -x .gitbook-cli/node_modules/.bin/gitbook ]]; then
-          npm install --prefix .gitbook-cli gitbook-cli@2.3.2 --no-audit --no-fund
-        fi
-
-    - name: Install GitBook dependencies
-      if: steps.gitbook-dependencies.outputs.cache-hit != 'true'
-      run: gitbook install
-      working-directory: _site
-
-    - name: Build GitBook
-      run: |
-        mkdir -p ../cache
-        if grep -Fxq 'build-native:' Makefile && [ -f scripts/build_languages.py ]; then
-          make build-native
-        else
-          gitbook build
-        fi
-      working-directory: _site
-
-    - name: Format output
-      run: |
-        legacy_command='docker run -t -w /gitbook -v `pwd`:/gitbook erlang:21  escript scripts/subdirectory_summary.escript'
-        if grep -Fq "$legacy_command" Makefile; then
-          perl -0pi -e 's{\Qdocker run -t -w /gitbook -v `pwd`:/gitbook erlang:21  escript scripts/subdirectory_summary.escript\E}{python3 ../_central/scripts/subdirectory_summary.py --site-dir .}' Makefile
-        fi
-        SEENICAL_PREVIEW_BUILD=1 make refine
-        if ( [ -f site-layout.json ] && python3 -c 'import json; assert json.load(open("site-layout.json")).get("version") == 2' ) ||
-           ( [ ! -f site-layout.json ] && [ -f seenical.json ] && [ -f .build/.language-build ] ); then
-          test -f .build/_book/index.html
-          echo 'PREVIEW_BOOK_DIR=_site/.build/_book' >> "$GITHUB_ENV"
-        else
-          echo 'PREVIEW_BOOK_DIR=_site/_book' >> "$GITHUB_ENV"
-        fi
-      working-directory: _site
+        set -euo pipefail
+        api="repos/$GITHUB_REPOSITORY/actions"
+        run_id=$(gh api --method POST "$api/workflows/build_preview_site.yml/dispatches" \
+          -H 'X-GitHub-Api-Version: 2022-11-28' -f ref="$GITHUB_REF_NAME" -F return_run_details=true \
+          -f "inputs[repository]=$SITE_REPOSITORY" -f "inputs[commit_sha]=$COMMIT_SHA" | jq -er '.workflow_run_id | numbers')
+        attempt="$api/runs/$run_id/attempts/1"
+        while true; do
+          state=$(gh api "$attempt" --jq 'if .status == "completed" then .conclusion else .status end')
+          case "$state" in
+            success) break ;;
+            queued|requested|waiting|pending|in_progress) sleep 15 ;;
+            *) echo "::error::Preview build $run_id ended with $state"; exit 1 ;;
+          esac
+        done
+        artifact_id=$(gh api "$api/runs/$run_id/artifacts?name=preview-1" | \
+          jq -er '[.artifacts[] | select(.name == "preview-1" and .expired == false)] | select(length == 1) | .[0].id | numbers')
+        gh api "$api/artifacts/$artifact_id/zip" > "$RUNNER_TEMP/preview.zip"
+        unzip -p "$RUNNER_TEMP/preview.zip" preview.tar.gz > "$RUNNER_TEMP/preview.tar.gz"
+        python3 -I _central/scripts/unpack_site.py "$RUNNER_TEMP/preview.tar.gz" site-content
+        test -s site-content/_book/index.html
 
     - name: Prevent preview indexing
       run: |
-        find "$PREVIEW_BOOK_DIR" -type f -name '*.html' -exec sed -i 's#</head>#<meta name="robots" content="noindex,nofollow,noarchive"></head>#' {} +
-        printf 'User-agent: *\nDisallow: /\n' > "$PREVIEW_BOOK_DIR/robots.txt"
-
-    - name: Restore current Node.js for deployment actions
-      uses: actions/setup-node@v4
-      with:
-        node-version: '22'
+        find site-content/_book -type f -name '*.html' -exec sed -i 's#</head>#<meta name="robots" content="noindex,nofollow,noarchive"></head>#' {} +
+        printf 'User-agent: *\nDisallow: /\n' > site-content/_book/robots.txt
 
     - name: Check preview deploy
-      env:
-        CHECK_URL: ${{ inputs.check_url }}
       run: |
         set -euo pipefail
-        release_size=$(du -sb "$PREVIEW_BOOK_DIR" | awk '{print $1}')
-        response=$(curl --fail-with-body -X POST "$CHECK_URL" \
-          -H "Content-Type: application/json" \
-          -d "{\"release_size\": $release_size}")
-        echo "Response: $response"
-        echo "$response" | grep -q '"success"[[:space:]]*:[[:space:]]*true'
+        size=$(du -sb site-content/_book | cut -f1)
+        check_url=$(jq -er '.inputs.check_url' "$GITHUB_EVENT_PATH")
+        curl -fsS -X POST "$check_url" -H "Content-Type: application/json" \
+          -d "{\"release_size\": $size}" | jq -e '.code == 200 and .data.success == true' >/dev/null
 
     - name: Upload preview site
       uses: maxim-top/upload-to-oss@1.0.2
@@ -151,7 +105,7 @@ jobs:
         access-key-secret: ${{ secrets.ALIYUN_ACCESS_KEY_SECRET }}
         bucket: grow-ai-sites
         endpoint: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
-        local-path: ${{ env.PREVIEW_BOOK_DIR }}
+        local-path: site-content/_book
         remote-path: /preview-${{ inputs.site_name }}
         delay-html-file-upload: true
         no-delete-remote-files: false
@@ -166,15 +120,16 @@ jobs:
       run: python3 _central/scripts/refresh_cdn.py --type Directory --path "https://preview-${{ inputs.site_name }}.site.chatai101.com/"
 
     - name: Send success callback
+      id: report_success
       if: success()
-      env:
-        CALLBACK_URL: ${{ inputs.callback_url }}
       run: |
-        curl --fail-with-body -X POST "$CALLBACK_URL" -H "Content-Type: application/json" -d '{"status":"ok"}'
+        CALLBACK_URL=$(jq -er '.inputs.callback_url' "$GITHUB_EVENT_PATH")
+        set -o pipefail
+        curl -fsS -X POST "$CALLBACK_URL" -H "Content-Type: application/json" -d '{"status":"ok"}' | jq -e '.code == 200 and .data.success == true' >/dev/null
 
     - name: Send failure callback
-      if: failure() || cancelled()
-      env:
-        CALLBACK_URL: ${{ inputs.callback_url }}
+      if: (failure() || cancelled()) && steps.report_success.outcome == 'skipped'
       run: |
-        curl --fail-with-body -X POST "$CALLBACK_URL" -H "Content-Type: application/json" -d '{"status":"error"}'
+        CALLBACK_URL=$(jq -er '.inputs.callback_url' "$GITHUB_EVENT_PATH")
+        set -o pipefail
+        curl -fsS -X POST "$CALLBACK_URL" -H "Content-Type: application/json" -d '{"status":"error"}' | jq -e '.code == 200 and .data.success == true' >/dev/null

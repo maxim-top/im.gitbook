@@ -1,0 +1,105 @@
+name: Build GrowAI preview artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Hosted site repository (owner/repo)'
+        required: true
+      commit_sha:
+        description: 'Exact preview commit SHA'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - name: Validate inputs
+      env:
+        REPOSITORY: ${{ inputs.repository }}
+        COMMIT_SHA: ${{ inputs.commit_sha }}
+        HOSTED_ORG: ${{ github.repository_owner }}
+      run: |
+        set -euo pipefail
+        [[ -n "$HOSTED_ORG" ]]
+        [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+        [[ "${REPOSITORY%%/*}" == "$HOSTED_ORG" ]]
+        [[ "$COMMIT_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
+
+    - name: Checkout build helper
+      uses: actions/checkout@v4
+      with:
+        path: _central
+        persist-credentials: false
+        fetch-depth: 1
+        sparse-checkout: |
+          scripts/subdirectory_summary.py
+        sparse-checkout-cone-mode: false
+
+    - name: Checkout preview commit
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ inputs.repository }}
+        ref: ${{ inputs.commit_sha }}
+        persist-credentials: false
+        fetch-depth: 1
+        submodules: 'true'
+        path: _site
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: '10'
+
+    - name: Prepare GitBook CLI
+      run: |
+        echo "${{ github.workspace }}/.gitbook-cli/node_modules/.bin" >> "$GITHUB_PATH"
+        npm install --prefix .gitbook-cli gitbook-cli@2.3.2 --no-audit --no-fund
+
+    - name: Install GitBook dependencies
+      run: gitbook install
+      working-directory: _site
+
+    - name: Build GitBook
+      run: |
+        mkdir -p ../cache
+        if grep -Fxq 'build-native:' Makefile && [ -f scripts/build_languages.py ]; then
+          make build-native
+        else
+          gitbook build
+        fi
+      working-directory: _site
+
+    - name: Format output
+      run: |
+        legacy_command='docker run -t -w /gitbook -v `pwd`:/gitbook erlang:21  escript scripts/subdirectory_summary.escript'
+        if grep -Fq "$legacy_command" Makefile; then
+          perl -0pi -e 's{\Qdocker run -t -w /gitbook -v `pwd`:/gitbook erlang:21  escript scripts/subdirectory_summary.escript\E}{python3 ../_central/scripts/subdirectory_summary.py --site-dir .}' Makefile
+        fi
+        SEENICAL_PREVIEW_BUILD=1 make refine
+        if ( [ -f site-layout.json ] && python3 -c 'import json; assert json.load(open("site-layout.json")).get("version") == 2' ) ||
+           ( [ ! -f site-layout.json ] && [ -f seenical.json ] && [ -f .build/.language-build ] ); then
+          test -f .build/_book/index.html
+          echo 'PREVIEW_BOOK_DIR=_site/.build/_book' >> "$GITHUB_ENV"
+        else
+          echo 'PREVIEW_BOOK_DIR=_site/_book' >> "$GITHUB_ENV"
+        fi
+      working-directory: _site
+
+    - name: Package static output
+      run: |
+        test -s "$PREVIEW_BOOK_DIR/index.html"
+        tar -czf "$RUNNER_TEMP/preview.tar.gz" -C "$(dirname "$PREVIEW_BOOK_DIR")" _book
+
+    - name: Save preview artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: preview-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/preview.tar.gz
+        retention-days: 1
+        compression-level: 0
+        if-no-files-found: error
