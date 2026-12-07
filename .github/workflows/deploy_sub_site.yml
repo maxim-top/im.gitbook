@@ -103,7 +103,34 @@ jobs:
         ALIYUN_ACCESS_KEY_ID: ${{ secrets.ALIYUN_ACCESS_KEY_ID }}
         ALIYUN_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_ACCESS_KEY_SECRET }}
         CDN_URL: ${{ github.event.inputs.cdn_url }}
-      run: python3 _central/scripts/refresh_cdn.py --type Directory --path "$CDN_URL"
+      run: |
+        set -euo pipefail
+        file="$RUNNER_TEMP/deployment-check.json"
+        check_url=$(jq -er '.inputs.check_url' "$GITHUB_EVENT_PATH")
+        if jq -e '.data.refresh_domains_after_upload == true' "$file" >/dev/null; then
+          file="$RUNNER_TEMP/current-refresh-targets.json"
+          curl --fail --silent --show-error --connect-timeout 5 --max-time 15 --retry 2 \
+            --get --data-urlencode 'refresh_targets=1' "$check_url" --output "$file"
+          urls=$(jq -er 'select(.code == 200) | .data.cdn_urls | arrays | .[]' "$file")
+        else
+          urls=$(jq -er --arg legacy "$CDN_URL" '(.data.cdn_urls // [$legacy])[]' "$file")
+        fi
+        failed=0
+        while IFS= read -r url; do
+          if ! python3 _central/scripts/refresh_cdn.py --type Directory --path "$url"; then
+            # Confirm removal with the same deployment code. A failed lookup leaves the refresh failed.
+            if curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
+                --get --data-urlencode "refresh_url=$url" "$check_url" \
+                --output "$RUNNER_TEMP/refresh-domain.json" && \
+                jq -e '.code == 200 and .data.removed == true' "$RUNNER_TEMP/refresh-domain.json" >/dev/null; then
+              echo "Skipped CDN refresh for removed domain: $url"
+              continue
+            fi
+            echo "::error::CDN refresh failed for $url"
+            failed=1
+          fi
+        done <<< "$urls"
+        exit "$failed"
 
     # Connector will verify the run after this job exits. A lost notice cannot change its result.
     - name: Notify Connector that deployment finished
