@@ -22,13 +22,10 @@ jobs:
       env:
         REPOSITORY: ${{ inputs.repository }}
         COMMIT_SHA: ${{ inputs.commit_sha }}
-        HOSTED_ORG: ${{ github.repository_owner }}
       run: |
         set -euo pipefail
-        [[ -n "$HOSTED_ORG" ]]
-        [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
-        [[ "${REPOSITORY%%/*}" == "$HOSTED_ORG" ]]
-        [[ "$COMMIT_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
+        [[ "$REPOSITORY" =~ ^(maxim-top|lanying-ai)/[A-Za-z0-9_.-]+$ ]] || exit 1
+        [[ "$COMMIT_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || exit 1
 
     - name: Checkout build helper
       uses: actions/checkout@v4
