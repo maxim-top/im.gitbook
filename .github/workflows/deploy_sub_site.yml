@@ -83,6 +83,10 @@ jobs:
         # Upload the built website files in "dist" directory to remote "my-website/" prefix
         local-path: site-content/_book
         remote-path: ${{ github.event.inputs.oss_path }}
+        headers: |
+          filename => filename.split('/').pop() === 'llms.txt'
+            ? { 'Content-Type': 'text/plain; charset=utf-8' }
+            : {}
 
         # Upload ALL other files before uploading HTML files
         delay-html-file-upload: true

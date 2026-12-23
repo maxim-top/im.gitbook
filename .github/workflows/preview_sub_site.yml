@@ -103,6 +103,10 @@ jobs:
         endpoint: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
         local-path: site-content/_book
         remote-path: /preview-${{ inputs.site_name }}
+        headers: |
+          filename => filename.split('/').pop() === 'llms.txt'
+            ? { 'Content-Type': 'text/plain; charset=utf-8' }
+            : {}
         delay-html-file-upload: true
         no-delete-remote-files: false
         retry: 10
